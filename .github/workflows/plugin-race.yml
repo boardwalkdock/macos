@@ -1,0 +1,70 @@
+name: plugin-race
+
+on:
+  push:
+    branches:
+      - 'ci/plugin-15'
+
+permissions:
+  contents: write
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  GIT_TERMINAL_PROMPT: 0
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: rework
+          path: macos
+      - name: Check existing plugin release
+        run: |
+          export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+          CNT=$(gh release view gk3-plugin-ready --json assets -q '.assets | length' 2>/dev/null || echo 0)
+          if [ "$CNT" -ge "2" ]; then
+            echo "SKIP=true" >> "$GITHUB_ENV"
+          else
+            echo "SKIP=false" >> "$GITHUB_ENV"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install brew deps
+        if: env.SKIP != 'true'
+        run: brew install llvm lld meson ninja bison glslang cmake mtools || true
+      - name: Setup rustup 1.98.0
+        if: env.SKIP != 'true'
+        working-directory: macos
+        run: |
+          export RUSTUP_HOME="$PWD/.build/rustup"
+          mkdir -p "$RUSTUP_HOME"
+          curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain none
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src --target aarch64-unknown-linux-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build plugins and upload
+        if: env.SKIP != 'true'
+        timeout-minutes: 45
+        working-directory: macos
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
+          export RUSTUP_HOME="$PWD/.build/rustup"
+          export PYTHONUNBUFFERED=1
+          make mesa 2>&1 | tee mesa.log || true
+          make local-nm-rotate 2>&1 | tee rotate.log || true
+          python3 tools/build_plugin.py 2>&1 | tee plugin-m8b.log || true
+          export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9"
+          python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir "$GK3_NM_BUNDLE_DIR" 2>&1 | tee plugin-m9.log || true
+          [ -d .build/nm_a690_plugin ] && tar -czf /tmp/bundles.tar.gz .build/nm_a690_plugin || tar -czf /tmp/bundles.tar.gz plugin-m8b.log
+          tar -czf /tmp/logs.tar.gz mesa.log rotate.log plugin-m8b.log plugin-m9.log 2>/dev/null || tar -czf /tmp/logs.tar.gz mesa.log
+          gh release view gk3-plugin-ready >/dev/null 2>&1 || gh release create gk3-plugin-ready --title "gaokun3 A690 plugins" --prerelease --notes "M8b and M9 bundles"
+          gh release upload gk3-plugin-ready /tmp/logs.tar.gz --clobber
+          cp /tmp/bundles.tar.gz "/tmp/plugin-bundles-macos-15.tar.gz"
+          gh release upload gk3-plugin-ready "/tmp/plugin-bundles-macos-15.tar.gz" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
