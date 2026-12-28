@@ -1,0 +1,63 @@
+name: mac15-kernel
+
+on:
+  push:
+    branches:
+      - 'ci/mac15-kernel'
+
+permissions:
+  contents: write
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  GIT_TERMINAL_PROMPT: 0
+
+jobs:
+  kernel:
+    runs-on: macos-15
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup tools and Xcode
+        run: |
+          brew install llvm dtc || true
+          for x in /Applications/Xcode_26*.app; do
+            if [ -d "$x" ]; then sudo xcode-select -s "$x/Contents/Developer" && break; fi
+          done
+          sudo xcodebuild -license accept || true
+          xcodebuild -version
+          python3 -m venv /tmp/kvenv
+          /tmp/kvenv/bin/pip install -q cryptography
+      - name: Download layout.json and IPSW
+        run: |
+          export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+          mkdir -p .build/26C62 .build/ipsw
+          gh release download "gk3-26C62-build-52288408677" -p 'layout.json' -D .build/26C62 --clobber
+          IPSW=".build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw"
+          curl -fL --connect-timeout 20 --speed-limit 51200 --speed-time 30 --retry 5 --retry-all-errors -C - -o "$IPSW" \
+            "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build kernel and upload (always upload logs/output)
+        run: |
+          export PATH="/tmp/kvenv/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+          export UNIXNU_IPSW="$PWD/.build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw"
+          export PYTHONUNBUFFERED=1
+          python3 tools/fetch.py 2>&1 | tee fetch.log || true
+          python3 tools/build_kernel.py 2>&1 | tee kernel.log || echo "kernel build failed"
+          rm -rf /tmp/kout && mkdir -p /tmp/kout
+          if [ -f .build/native/candidate ]; then
+            C=$(cat .build/native/candidate)
+            mkdir -p "/tmp/kout/$C"
+            cp -R ".build/native/$C"/* "/tmp/kout/$C/" 2>/dev/null || true
+            echo -n "$C" > /tmp/kout/candidate
+          fi
+          find .build/gaokun3 -name "gaokun3.dtb" -exec cp {} /tmp/kout/gaokun3.dtb \; 2>/dev/null || true
+          tar -czf /tmp/mac15-kernel-out.tar.gz -C /tmp kout
+          tar -czf /tmp/mac15-kernel-logs.tar.gz kernel.log fetch.log
+          TAG="gk3-mac15-kernel-${{ github.run_id }}"
+          gh release create "$TAG" --title "mac15 kernel $TAG" --prerelease --notes "Run $GITHUB_RUN_ID" || true
+          gh release upload "$TAG" /tmp/mac15-kernel-out.tar.gz /tmp/mac15-kernel-logs.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
