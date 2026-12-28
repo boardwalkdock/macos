@@ -29,19 +29,17 @@ jobs:
       - name: Checkout fork
         uses: actions/checkout@v4
 
-      - name: Preflight disk space and environment
+      - name: Preflight environment
         run: |
           df -h
           sw_vers
           xcodebuild -version || true
-          ls -d /Applications/Xcode*.app || true
           python3 --version
 
       - name: Install Homebrew dependencies
         run: |
-          brew install llvm lld dtc meson ninja bison glslang cmake mtools zstd wget python@3.13 || brew list
-          which clang lld-link dtc meson ninja cmake mformat || true
-          ls /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/lld/bin/lld-link
+          brew install llvm lld dtc meson ninja bison glslang cmake mtools zstd wget || brew list
+          ls -l /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/lld/bin/lld-link
 
       - name: Setup rustup 1.98.0 in repo .build/rustup
         run: |
@@ -76,75 +74,85 @@ jobs:
       - name: Fetch pinned upstream sources and legacy tcblaunch.exe
         run: |
           export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
-          python3 tools/fetch.py
+          python3 tools/fetch.py 2>&1 | tee fetch.log
           curl -fL --retry 5 -o tcblaunch.exe \
             "https://raw.githubusercontent.com/gaokun3/packages/main/platform/el2/tcblaunch.exe"
           echo "20679a1586d0211d1ff98730194bd53bbd10b7c844f3b6b3c6b404011b033b28  tcblaunch.exe" | shasum -a 256 -c -
 
-      - name: Build Shared.raw APFS container (64 GiB, no pre-created user -> OOBE setup)
+      - name: Build Shared.raw APFS container
         run: |
           export PATH="/tmp/gk3-venv/bin:/opt/homebrew/opt/llvm/bin:$HOME/.cargo/bin:$PATH"
           python3 tools/make_shared_apfs.py --gib 64 --no-user --manifest .build/26C62/manifest.json 2>&1 | tee shared-apfs.log
 
-      - name: Upload Shared.raw to release (split parts) immediately
-        id: release
-        run: |
-          TAG="gk3-26C62-build-${{ github.run_id }}"
-          echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
-          gh release create "$TAG" --title "gaokun3 macOS 27.3 ($TAG)" --prerelease --notes "Build run $GITHUB_RUN_ID (SHA ${{ github.sha }})"
-          zstd -19 -T0 .build/26C62/Shared.raw -o /tmp/Shared.raw.zst
-          split -b 1800m -d /tmp/Shared.raw.zst /tmp/Shared.raw.zst.part_
-          shasum -a 256 /tmp/Shared.raw.zst .build/26C62/Shared.raw > /tmp/Shared-checksums.txt
-          gh release upload "$TAG" /tmp/Shared-checksums.txt .build/26C62/layout.json --clobber
-          for f in /tmp/Shared.raw.zst.part_*; do
-            gh release upload "$TAG" "$f" --clobber
-          done
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build efi-pair, M9 plugin, kernel, and export USB + internal ESPs
-        id: kernels
-        continue-on-error: true
+      - name: Upload Shared.raw to release and keep ESP/kernel build running
         run: |
           export PATH="/tmp/gk3-venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$HOME/.cargo/bin:$PATH"
           export RUSTUP_HOME="$PWD/.build/rustup"
-          python3 tools/fetch.py --video-planes || true
-          make efi-pair 2>&1 | tee efi-pair.log
-          make mesa 2>&1 | tee mesa.log
-          make local-nm-rotate 2>&1 | tee rotate.log
-          export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9"
-          python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir "$GK3_NM_BUNDLE_DIR" 2>&1 | tee plugin.log
-          python3 tools/build_kernel.py 2>&1 | tee kernel.log
-          make check-candidates 2>&1 | tee candidates.log
-          rm -rf .build/usb-esp .build/int-esp
-          flags="$(cat board/gaokun3/configs/rework-daily.args)"
-          python3 tools/esp_export.py --output .build/usb-esp \
-            --efi-dir .build/efi/usb-pair --tcblaunch "$PWD/tcblaunch.exe" \
-            --boot-args "$flags gaokun-usb-store=2" 2>&1 | tee usb-esp.log
-          python3 tools/esp_export.py --output .build/int-esp \
-            --efi-dir .build/efi/pair --tcblaunch "$PWD/tcblaunch.exe" \
-            --boot-args "$flags" 2>&1 | tee int-esp.log
+          export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+          TAG="gk3-26C62-build-${{ github.run_id }}"
 
-      - name: Upload ESP packages or failure logs to release
+          # Background job: compress & upload Shared.raw parts while kernel builds
+          (
+            zstd -3 -T0 .build/26C62/Shared.raw -o /tmp/Shared.raw.zst
+            split -b 1800m -d /tmp/Shared.raw.zst /tmp/Shared.raw.zst.part_
+            shasum -a 256 /tmp/Shared.raw.zst .build/26C62/Shared.raw > /tmp/Shared-checksums.txt
+            gh release create "$TAG" --title "gaokun3 macOS 27.3 ($TAG)" --prerelease --notes "Run $GITHUB_RUN_ID"
+            gh release upload "$TAG" /tmp/Shared-checksums.txt .build/26C62/layout.json .build/26C62/manifest.json --clobber
+            for f in /tmp/Shared.raw.zst.part_*; do
+              gh release upload "$TAG" "$f" --clobber
+            done
+            touch /tmp/shared-upload.done
+          ) > /tmp/shared-upload.log 2>&1 &
+          UPLOAD_PID=$!
+
+          # Foreground: independent-tolerant steps for efi-pair, mesa, plugin, kernel
+          run_step() {
+            name="$1"; shift
+            echo "=== STEP $name ==="
+            if "$@" 2>&1 | tee "$name.log"; then
+              echo "STEP $name OK"
+            else
+              rc=$?
+              echo "STEP $name FAILED (rc=$rc)" | tee -a "$name.log"
+            fi
+          }
+
+          run_step fetch-extras python3 tools/fetch.py --video-planes
+          run_step efi-pair make efi-pair
+          run_step mesa make mesa
+          run_step rotate make local-nm-rotate
+
+          export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9"
+          run_step plugin python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir "$GK3_NM_BUNDLE_DIR"
+          run_step kernel python3 tools/build_kernel.py
+          run_step candidates make check-candidates
+
+          flags="$(cat board/gaokun3/configs/rework-daily.args)"
+          rm -rf .build/usb-esp .build/int-esp
+          run_step usb-esp python3 tools/esp_export.py --output .build/usb-esp \
+            --efi-dir .build/efi/usb-pair --tcblaunch "$PWD/tcblaunch.exe" \
+            --boot-args "$flags gaokun-usb-store=2"
+          run_step int-esp python3 tools/esp_export.py --output .build/int-esp \
+            --efi-dir .build/efi/pair --tcblaunch "$PWD/tcblaunch.exe" \
+            --boot-args "$flags"
+
+          echo "Waiting for background Shared.raw upload to finish..."
+          wait "$UPLOAD_PID" || echo "Background upload exited non-zero"
+
+      - name: Upload ESP packages and logs (always)
         if: always()
         run: |
+          export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
           TAG="gk3-26C62-build-${{ github.run_id }}"
-          # Ensure release exists even if earlier steps failed
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "gaokun3 macOS 27.3 ($TAG)" --prerelease --notes "Build run $GITHUB_RUN_ID"
-          STAGE=/tmp/gk3-upload
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "gaokun3 macOS 27.3 ($TAG)" --prerelease --notes "Run $GITHUB_RUN_ID (early exit)"
+          [ -f /tmp/shared-upload.log ] && cp /tmp/shared-upload.log shared-upload.log
+          tar -czf /tmp/build-logs.tar.gz *.log .build/26C62/*.log 2>/dev/null || tar -czf /tmp/build-logs.tar.gz *.log 2>/dev/null || true
+          STAGE=/tmp/gk3-esp-stage
           rm -rf "$STAGE" && mkdir -p "$STAGE"
           for d in .build/usb-esp .build/int-esp .build/efi/usb-pair .build/efi/pair; do
             [ -d "$d" ] && cp -R "$d" "$STAGE/$(echo "$d" | tr '/' '_')"
           done
           [ -f tcblaunch.exe ] && cp tcblaunch.exe "$STAGE/"
-          tar -czf "$STAGE/esp-packages.tar.gz" -C "$STAGE" .
-          tar -czf /tmp/build-logs.tar.gz *.log .build/26C62/*.log 2>/dev/null || true
-          gh release upload "$TAG" "$STAGE/esp-packages.tar.gz" --clobber
-          [ -f /tmp/build-logs.tar.gz ] && gh release upload "$TAG" /tmp/build-logs.tar.gz --clobber
-          # Also try to upload logs from kernel step even on failure via previous step outputs? logs archived in workspace tar below
-          if [ "${{ steps.kernels.outcome }}" != "success" ]; then
-            echo "Kernel build outcome: ${{ steps.kernels.outcome }}"
-          fi
+          tar -czf /tmp/esp-packages.tar.gz -C "$STAGE" .
+          gh release upload "$TAG" /tmp/build-logs.tar.gz /tmp/esp-packages.tar.gz --clobber
           echo "Release URL: $(gh release view "$TAG" --json url -q .url)"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
