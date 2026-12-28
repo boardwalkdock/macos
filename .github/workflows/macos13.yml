@@ -1,0 +1,127 @@
+name: macos13-serial
+
+on:
+  push:
+    branches:
+      - 'ci/macos13'
+
+permissions:
+  contents: write
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  GIT_TERMINAL_PROMPT: 0
+
+jobs:
+  serial:
+    runs-on: macos-13
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install base tools & Xcode check
+        run: |
+          uname -m
+          brew install llvm lld dtc meson ninja bison glslang cmake mtools nasm zstd || true
+          ls -d /Applications/Xcode*.app || true
+          for x in /Applications/Xcode_26*.app; do
+            if [ -d "$x" ]; then sudo xcode-select -s "$x/Contents/Developer" && break; fi
+          done
+          sudo xcodebuild -license accept || true
+          xcodebuild -version || true
+          python3 --version
+          python3 -m venv /tmp/kvenv
+          /tmp/kvenv/bin/pip install -q cryptography
+
+      - name: Create release
+        run: |
+          TAG="gk3-mac13-${{ github.run_id }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          gh release create "$TAG" --title "gaokun3 macos-13 build $TAG" --prerelease --notes "Run $GITHUB_RUN_ID"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build EFI pairs and upload immediately
+        timeout-minutes: 25
+        run: |
+          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:$PATH"
+          export CLANG=$(command -v clang)
+          export LLD_LINK=$(command -v lld-link || true)
+          make efi-pair 2>&1 | tee efi-int.log || true
+          python3 tools/build_efi.py --usb 2>&1 | tee efi-usb.log || true
+          curl -fL --retry 5 -o tcblaunch.exe "https://raw.githubusercontent.com/gaokun3/packages/main/platform/el2/tcblaunch.exe"
+          rm -rf /tmp/efi_out && mkdir -p /tmp/efi_out/pair /tmp/efi_out/usb-pair
+          cp -R .build/efi/pair/* /tmp/efi_out/pair/ 2>/dev/null || true
+          cp -R .build/efi/usb-pair/* /tmp/efi_out/usb-pair/ 2>/dev/null || true
+          cp tcblaunch.exe /tmp/efi_out/
+          tar -czf /tmp/efi-pairs.tar.gz -C /tmp efi_out
+          tar -czf /tmp/efi-logs.tar.gz efi-int.log efi-usb.log 2>/dev/null || true
+          gh release upload "$TAG" /tmp/efi-pairs.tar.gz /tmp/efi-logs.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download layout.json and IPSW
+        timeout-minutes: 20
+        run: |
+          export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+          mkdir -p .build/26C62 .build/ipsw
+          gh release download "gk3-26C62-build-52288408677" -p 'layout.json' -D .build/26C62 --clobber
+          IPSW=".build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw"
+          curl -fL --connect-timeout 20 --speed-limit 51200 --speed-time 30 --retry 5 --retry-all-errors -C - -o "$IPSW" \
+            "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
+          echo "4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87  $IPSW" | shasum -a 256 -c -
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build kernel and package (upload artifacts & logs immediately)
+        timeout-minutes: 75
+        run: |
+          export PATH="/tmp/kvenv/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+          export UNIXNU_IPSW="$PWD/.build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw"
+          export PYTHONUNBUFFERED=1
+          python3 tools/fetch.py 2>&1 | tee fetch.log || true
+          timeout 3600 python3 tools/build_kernel.py 2>&1 | tee kernel.log || echo "kernel build failed"
+          flags="$(cat board/gaokun3/configs/rework-daily.args)"
+          rm -rf .build/usb-esp .build/int-esp
+          python3 tools/esp_export.py --output .build/usb-esp \
+            --efi-dir .build/efi/usb-pair --tcblaunch "$PWD/tcblaunch.exe" \
+            --boot-args "$flags gaokun-usb-store=2" 2>&1 | tee usb-esp.log || true
+          python3 tools/esp_export.py --output .build/int-esp \
+            --efi-dir .build/efi/pair --tcblaunch "$PWD/tcblaunch.exe" \
+            --boot-args "$flags" 2>&1 | tee int-esp.log || true
+          rm -rf /tmp/kpkg && mkdir -p /tmp/kpkg
+          if [ -f .build/native/candidate ]; then
+            C=$(cat .build/native/candidate)
+            mkdir -p "/tmp/kpkg/native/$C"
+            cp -R ".build/native/$C"/* "/tmp/kpkg/native/$C/" 2>/dev/null || true
+            echo -n "$C" > /tmp/kpkg/native/candidate
+          fi
+          find .build/gaokun3 -name "gaokun3.dtb" -exec cp {} /tmp/kpkg/gaokun3.dtb \; 2>/dev/null || true
+          [ -d .build/usb-esp ] && cp -R .build/usb-esp /tmp/kpkg/usb-esp
+          [ -d .build/int-esp ] && cp -R .build/int-esp /tmp/kpkg/int-esp
+          tar -czf /tmp/kernel-output.tar.gz -C /tmp kpkg
+          tar -czf /tmp/kernel-logs.tar.gz kernel.log fetch.log usb-esp.log int-esp.log 2>/dev/null || true
+          gh release upload "$TAG" /tmp/kernel-output.tar.gz /tmp/kernel-logs.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build M9 A690 plugin and upload
+        timeout-minutes: 75
+        run: |
+          export RUSTUP_HOME="$PWD/.build/rustup"
+          curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh || true
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain none
+          export PATH="$HOME/.cargo/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src --target aarch64-unknown-linux-gnu || true
+          make mesa 2>&1 | tee mesa.log || true
+          make local-nm-rotate 2>&1 | tee rotate.log || true
+          python3 tools/build_plugin.py 2>&1 | tee plugin-m8b.log || true
+          export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9"
+          python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir "$GK3_NM_BUNDLE_DIR" 2>&1 | tee plugin-m9.log || true
+          tar -czf /tmp/plugin-output.tar.gz .build/nm_a690_plugin 2>/dev/null || tar -czf /tmp/plugin-output.tar.gz plugin-m8b.log
+          tar -czf /tmp/plugin-logs.tar.gz mesa.log rotate.log plugin-m8b.log plugin-m9.log 2>/dev/null || true
+          gh release upload "$TAG" /tmp/plugin-output.tar.gz /tmp/plugin-logs.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
