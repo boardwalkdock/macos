@@ -1,0 +1,150 @@
+name: gk3-build
+
+on:
+  push:
+    branches:
+      - 'ci/*'
+  workflow_dispatch:
+    inputs:
+      gib:
+        description: Shared.raw size in GiB
+        default: "64"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gk3-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Preflight disk space and environment
+        run: |
+          df -h
+          sw_vers
+          xcodebuild -version || true
+          ls -d /Applications/Xcode*.app || true
+          python3 --version
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install llvm lld dtc meson ninja bison glslang cmake mtools zstd wget python@3.13 || brew list
+          which clang lld-link dtc meson ninja cmake mformat || true
+          ls /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/lld/bin/lld-link
+
+      - name: Setup rustup 1.98.0 in repo .build/rustup
+        run: |
+          export RUSTUP_HOME="$PWD/.build/rustup"
+          mkdir -p "$RUSTUP_HOME"
+          curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain none
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src --target aarch64-unknown-linux-gnu
+          "$RUSTUP_HOME/toolchains/1.98.0-aarch64-apple-darwin/bin/rustc" --version
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Python cryptography for AEA unwrap
+        run: |
+          python3 -m venv /tmp/gk3-venv
+          /tmp/gk3-venv/bin/pip install -q cryptography
+          echo "/tmp/gk3-venv/bin" >> "$GITHUB_PATH"
+          /tmp/gk3-venv/bin/python -c "import cryptography; print('cryptography ok')"
+
+      - name: Download Apple IPSW 26C62 (resumable) and verify SHA-256
+        run: |
+          mkdir -p .build/ipsw
+          IPSW=".build/ipsw/UniversalMac_27.3_26C62_Restore.ipsw"
+          for i in 1 2 3 4 5; do
+            curl -fL --connect-timeout 20 --speed-limit 102400 --speed-time 30 --retry 5 --retry-all-errors -C - -o "$IPSW" \
+              "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw" && break
+            echo "IPSW download attempt $i failed, retrying..."
+            sleep 5
+          done
+          echo "4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87  $IPSW" | shasum -a 256 -c -
+
+      - name: Fetch pinned upstream sources and legacy tcblaunch.exe
+        run: |
+          export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+          python3 tools/fetch.py
+          curl -fL --retry 5 -o tcblaunch.exe \
+            "https://raw.githubusercontent.com/gaokun3/packages/main/platform/el2/tcblaunch.exe"
+          echo "20679a1586d0211d1ff98730194bd53bbd10b7c844f3b6b3c6b404011b033b28  tcblaunch.exe" | shasum -a 256 -c -
+
+      - name: Build Shared.raw APFS container (64 GiB, no pre-created user -> OOBE setup)
+        run: |
+          export PATH="/tmp/gk3-venv/bin:/opt/homebrew/opt/llvm/bin:$HOME/.cargo/bin:$PATH"
+          python3 tools/make_shared_apfs.py --gib 64 --no-user --manifest .build/26C62/manifest.json 2>&1 | tee shared-apfs.log
+
+      - name: Upload Shared.raw to release (split parts) immediately
+        id: release
+        run: |
+          TAG="gk3-26C62-build-${{ github.run_id }}"
+          echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
+          gh release create "$TAG" --title "gaokun3 macOS 27.3 ($TAG)" --prerelease --notes "Build run $GITHUB_RUN_ID (SHA ${{ github.sha }})"
+          zstd -19 -T0 .build/26C62/Shared.raw -o /tmp/Shared.raw.zst
+          split -b 1800m -d /tmp/Shared.raw.zst /tmp/Shared.raw.zst.part_
+          shasum -a 256 /tmp/Shared.raw.zst .build/26C62/Shared.raw > /tmp/Shared-checksums.txt
+          gh release upload "$TAG" /tmp/Shared-checksums.txt .build/26C62/layout.json --clobber
+          for f in /tmp/Shared.raw.zst.part_*; do
+            gh release upload "$TAG" "$f" --clobber
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build efi-pair, M9 plugin, kernel, and export USB + internal ESPs
+        id: kernels
+        continue-on-error: true
+        run: |
+          export PATH="/tmp/gk3-venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$HOME/.cargo/bin:$PATH"
+          export RUSTUP_HOME="$PWD/.build/rustup"
+          python3 tools/fetch.py --video-planes || true
+          make efi-pair 2>&1 | tee efi-pair.log
+          make mesa 2>&1 | tee mesa.log
+          make local-nm-rotate 2>&1 | tee rotate.log
+          export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9"
+          python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir "$GK3_NM_BUNDLE_DIR" 2>&1 | tee plugin.log
+          python3 tools/build_kernel.py 2>&1 | tee kernel.log
+          make check-candidates 2>&1 | tee candidates.log
+          rm -rf .build/usb-esp .build/int-esp
+          flags="$(cat board/gaokun3/configs/rework-daily.args)"
+          python3 tools/esp_export.py --output .build/usb-esp \
+            --efi-dir .build/efi/usb-pair --tcblaunch "$PWD/tcblaunch.exe" \
+            --boot-args "$flags gaokun-usb-store=2" 2>&1 | tee usb-esp.log
+          python3 tools/esp_export.py --output .build/int-esp \
+            --efi-dir .build/efi/pair --tcblaunch "$PWD/tcblaunch.exe" \
+            --boot-args "$flags" 2>&1 | tee int-esp.log
+
+      - name: Upload ESP packages or failure logs to release
+        if: always()
+        run: |
+          TAG="gk3-26C62-build-${{ github.run_id }}"
+          # Ensure release exists even if earlier steps failed
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "gaokun3 macOS 27.3 ($TAG)" --prerelease --notes "Build run $GITHUB_RUN_ID"
+          STAGE=/tmp/gk3-upload
+          rm -rf "$STAGE" && mkdir -p "$STAGE"
+          for d in .build/usb-esp .build/int-esp .build/efi/usb-pair .build/efi/pair; do
+            [ -d "$d" ] && cp -R "$d" "$STAGE/$(echo "$d" | tr '/' '_')"
+          done
+          [ -f tcblaunch.exe ] && cp tcblaunch.exe "$STAGE/"
+          tar -czf "$STAGE/esp-packages.tar.gz" -C "$STAGE" .
+          tar -czf /tmp/build-logs.tar.gz *.log .build/26C62/*.log 2>/dev/null || true
+          gh release upload "$TAG" "$STAGE/esp-packages.tar.gz" --clobber
+          [ -f /tmp/build-logs.tar.gz ] && gh release upload "$TAG" /tmp/build-logs.tar.gz --clobber
+          # Also try to upload logs from kernel step even on failure via previous step outputs? logs archived in workspace tar below
+          if [ "${{ steps.kernels.outcome }}" != "success" ]; then
+            echo "Kernel build outcome: ${{ steps.kernels.outcome }}"
+          fi
+          echo "Release URL: $(gh release view "$TAG" --json url -q .url)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
