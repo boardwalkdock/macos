@@ -143,6 +143,7 @@ jobs:
             cp -R ".build/native/$C"/* /tmp/kstage/payload/ 2>/dev/null || true
           fi
           find .build -maxdepth 4 -name "*.macho" -exec cp {} /tmp/kstage/ \; 2>/dev/null || true
+          cp -f .build/gaokun3/gaokun3.dtb /tmp/kstage/gaokun3.dtb 2>/dev/null || find .build -name "gaokun3.dtb" -exec cp {} /tmp/kstage/gaokun3.dtb \; 2>/dev/null || true
           tar -czf /tmp/kernel-artifacts.tar.gz -C /tmp kstage
           tar -czf /tmp/kernel-logs.tar.gz kernel.log fetch.log 2>/dev/null || tar -czf /tmp/kernel-logs.tar.gz kernel.log 2>/dev/null || true
           gh release upload "$TAG" /tmp/kernel-artifacts.tar.gz /tmp/kernel-logs.tar.gz --clobber
