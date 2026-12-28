@@ -99,23 +99,26 @@ jobs:
           export PYTHONUNBUFFERED=1
           python3 tools/fetch.py 2>&1 | tee fetch.log || true
           # Use perl alarm-based timeout for macOS (no coreutils timeout by default)
-          python3 - <<'PY' 2>&1 | tee kernel.log
+          cat > /tmp/run_timed.py <<'PY'
           import subprocess, sys, time
-          cmd = [sys.executable, "tools/build_kernel.py"]
+          limit = int(sys.argv[1])
+          cmd = sys.argv[2:]
           p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
           t0 = time.time()
           try:
               for line in p.stdout:
                   print(line, end="", flush=True)
-                  if time.time() - t0 > 2400:
-                      raise TimeoutError("kernel build exceeded 40 min hard limit")
+                  if time.time() - t0 > limit:
+                      raise TimeoutError(f"command exceeded {limit}s")
               p.wait(timeout=10)
               sys.exit(p.returncode)
           except Exception as e:
-              print("KERNEL BUILD ABORTED:", e, flush=True)
+              print("COMMAND ABORTED:", e, flush=True)
               p.kill()
               sys.exit(1)
           PY
+          sed -i '' 's/^          //' /tmp/run_timed.py
+          python3 /tmp/run_timed.py 2400 "$(which python3)" tools/build_kernel.py 2>&1 | tee kernel.log
       - name: Upload kernel packages and build tree logs
         if: always()
         env:
@@ -159,12 +162,10 @@ jobs:
         run: |
           export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$HOME/.cargo/bin:$PATH"
           export RUSTUP_HOME="$PWD/.build/rustup"
-          run_timed() {
-            label="$1"; limit="$2"; shift 2
-            echo "=== START $label (limit ${limit}s) ==="
-            python3 - "$limit" "$@" <<'PY' 2>&1 | tee -a plugin.log
+          cat > /tmp/run_timed.py <<'PY'
           import subprocess, sys, time
-          limit = int(sys.argv[1]); cmd = sys.argv[2:]
+          limit = int(sys.argv[1])
+          cmd = sys.argv[2:]
           p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
           t0 = time.time()
           try:
@@ -179,6 +180,11 @@ jobs:
               p.kill()
               sys.exit(1)
           PY
+          sed -i '' 's/^          //' /tmp/run_timed.py
+          run_timed() {
+            label="$1"; limit="$2"; shift 2
+            echo "=== START $label (limit ${limit}s) ==="
+            python3 /tmp/run_timed.py "$limit" "$@" 2>&1 | tee -a plugin.log
           }
           run_timed fetch 900 python3 tools/fetch.py || true
           run_timed mesa 900 make mesa || true
