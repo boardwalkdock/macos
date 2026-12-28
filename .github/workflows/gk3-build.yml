@@ -79,18 +79,20 @@ jobs:
           curl -fL --connect-timeout 20 --speed-limit 102400 --speed-time 30 --retry 5 --retry-all-errors -C - -o "$IPSW" \
             "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
           echo "4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87  $IPSW" | shasum -a 256 -c -
-      - name: Download exact layout.json and Shared.raw from the prior build release
+      - name: Download exact layout.json from the prior build release
         run: |
           export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
           SRC_TAG="gk3-26C62-build-52288408677"
-          mkdir -p .build/26C62 /tmp/rawdl
+          mkdir -p .build/26C62
           gh release download "$SRC_TAG" -p 'layout.json' -D .build/26C62 --clobber
-          gh release download "$SRC_TAG" -p 'manifest.json' -D .build/26C62 --clobber
-          gh release download "$SRC_TAG" -p 'Shared.raw.zst.part_*' -D /tmp/rawdl --clobber
-          cat /tmp/rawdl/Shared.raw.zst.part_* > /tmp/Shared.raw.zst
-          zstd -d -f /tmp/Shared.raw.zst -o .build/26C62/Shared.raw
-          ls -lh .build/26C62/Shared.raw
-          echo "3ad9858f00c220936b61523b2e7a2972ef4045d70ee47fd9a489e539a0066f68  .build/26C62/Shared.raw" | shasum -a 256 -c -
+          cat .build/26C62/layout.json
+
+      - name: Push progress tag (kernel started)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "gk3-progress-kernel-start-${{ github.run_id }}" || true
+          git push origin "refs/tags/gk3-progress-kernel-start-${{ github.run_id }}" || true
       - name: Build kernel and package (hard 40 min timeout, non-interactive)
         id: kbuild
         run: |
@@ -118,7 +120,10 @@ jobs:
               sys.exit(1)
           PY
           sed -i '' 's/^          //' /tmp/run_timed.py
+          git tag "gk3-progress-kernel-building-${{ github.run_id }}" && git push origin "refs/tags/gk3-progress-kernel-building-${{ github.run_id }}" || true
           python3 /tmp/run_timed.py 2400 "$(which python3)" tools/build_kernel.py 2>&1 | tee kernel.log
+          echo "KERNEL_EXIT=$?" > /tmp/kexit.txt
+          git tag "gk3-progress-kernel-finished-${{ github.run_id }}" && git push origin "refs/tags/gk3-progress-kernel-finished-${{ github.run_id }}" || true
       - name: Upload kernel packages and build tree logs
         if: always()
         env:
@@ -187,10 +192,13 @@ jobs:
             python3 /tmp/run_timed.py "$limit" "$@" 2>&1 | tee -a plugin.log
           }
           run_timed fetch 900 python3 tools/fetch.py || true
+          git tag "gk3-progress-plugin-mesa-start-${{ github.run_id }}" && git push origin "refs/tags/gk3-progress-plugin-mesa-start-${{ github.run_id }}" || true
           run_timed mesa 900 make mesa || true
+          git tag "gk3-progress-plugin-mesa-end-${{ github.run_id }}" && git push origin "refs/tags/gk3-progress-plugin-mesa-end-${{ github.run_id }}" || true
           run_timed rotate 600 make local-nm-rotate || true
           # Build default M8b plugin first (needed for USB daily config by default)
           run_timed plugin-m8b 1500 python3 tools/build_plugin.py || true
+          git tag "gk3-progress-plugin-m8b-done-${{ github.run_id }}" && git push origin "refs/tags/gk3-progress-plugin-m8b-done-${{ github.run_id }}" || true
           # Then attempt M9 plugin
           export GK3_NM_BUNDLE_DIR="$PWD/.build/nm_a690_plugin/m9"
           run_timed plugin-m9 1500 python3 tools/build_plugin.py --ws-gmem --ws-capture-fix --work-dir "$GK3_NM_BUNDLE_DIR" || true
